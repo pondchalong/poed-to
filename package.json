@@ -1,0 +1,17 @@
+{
+  "name": "poed-to",
+  "version": "1.0.0",
+  "description": "เว็บสร้างและเล่น D&D ที่มี DM",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test test/engine.test.js",
+    "test:browser": "python test/browser.py"
+  },
+  "dependencies": {
+    "@fontsource/ibm-plex-sans-thai": "^6.0.0",
+    "@fontsource/mali": "^6.0.0",
+    "peer": "^1.0.2",
+    "peerjs": "^1.5.5"
+  },
+  "private": true
+}
