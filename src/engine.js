@@ -122,13 +122,16 @@ const normScript = r => {
 function normHero(r) {
   r = obj(r); const ab = obj(r.abil), max = int(r.max ?? r.hp, 10, 1, 999), out = {};
   for (const k in ABIL) out[k] = int(ab[k], 10, 1, 30);
-  return {
+  const h = {
     id: str(r.id, 40) || uid("h"), name: str(r.name, 40) || "ผู้กล้าไร้ชื่อ", cls: str(r.cls, 40), art: ARTS.includes(r.art) ? r.art : "knight", img: str(r.img, 40), color: color(r.color, "#3d8f7a"),
     max, hp: int(r.hp, max, 0, max), ac: int(r.ac, 12, 1, 40), speed: int(r.speed, 6, 1, 30), prof: int(r.prof, 2, 0, 10), abil: out, saves: arr(r.saves).filter(k => ABIL[k]),
     attacks: normAttacks(r.attacks), items: arr(r.items).slice(0, 40).map(i => str(i, 60)).filter(Boolean), conds: arr(r.conds).slice(0, 10).map(i => str(i, 30)).filter(Boolean),
     notes: str(r.notes, 1500), link: /^https:\/\/(www\.)?dndbeyond\.com\//.test(r.link) ? str(r.link, 200) : ""
   };
+  if (h.hp <= 0 && r.ds) h.ds = normDs(r.ds);
+  return h;
 }
+const normDs = d => { d = obj(d); return { s: int(d.s, 0, 0, 3), f: int(d.f, 0, 0, 3), end: ["stable", "dead"].includes(d.end) ? d.end : "" }; };
 function normToken(r) {
   r = obj(r); const kind = ["npc", "enemy", "hero"].includes(r.kind) ? r.kind : "npc", max = int(r.max ?? r.hp, 8, 1, 999);
   const t = {
@@ -272,14 +275,44 @@ function startSession(camp) {
 }
 function log(S, e) { if (!S.log) return; e.n = S.n = (S.n || 0) + 1; S.log.push(e); if (S.log.length > 250) S.log.splice(0, S.log.length - 250); return e; }
 
+/* ---------- death save ----------
+   hero.ds = { s: ผ่าน, f: ไม่ผ่าน, end: "" | "stable" | "dead" } มีเฉพาะตอน HP 0 (เกมที่บันทึกจากรุ่นก่อนอาจยังไม่มี)
+   ครบเงื่อนไขตายแล้วไม่ตายเอง แต่ตั้งคำถามให้ DM ใน pend แบบ "death" */
+const DOWN = "หมดสติ", STABLE = "ทรงตัว", DEAD = "ตาย";
+const dsOf = h => h.ds || (h.ds = normDs());
+const isDead = h => !!h && h.hp <= 0 && !!h.ds && h.ds.end === "dead";
+const dropPend = (S, h, ...ks) => { S.pend = arr(S.pend).filter(p => p.heroId !== h.id || !ks.includes(p.ds ? "ds" : p.k)); };
+const setConds = (h, ...on) => { h.conds = [...h.conds.filter(c => ![DOWN, STABLE, DEAD].includes(c)), ...on]; };
+function askDeath(S, h) {
+  const f = heroToken(S, h.id), d = dsOf(h); if (!f || d.end || d.f >= 3 || S.pend.some(p => p.heroId === h.id && (p.ds || p.k === "death"))) return;
+  S.pend.push({ id: uid("p"), k: "roll", ds: 1, save: true, abil: "con", dc: 10, label: "Death save", heroId: h.id, tid: f.t.id, ctx: { tid: f.t.id }, pass: [], fail: [], rest: [], back: f.t.id });
+}
+function doom(S, h, why) {
+  h.ds = { ...dsOf(h), f: 3, end: "" }; setConds(h, DOWN); dropPend(S, h, "ds"); if (S.pend.some(p => p.k === "death" && p.heroId === h.id)) return;
+  const f = heroToken(S, h.id); S.pend.push({ id: uid("p"), k: "death", heroId: h.id, tid: f ? f.t.id : "", label: h.name + " " + why }); log(S, { k: "sys", text: h.name + " " + why });
+}
+function settle(S, h) { const d = dsOf(h); if (d.f >= 3) doom(S, h, "ไม่ผ่าน death save ครบ 3 ครั้ง"); else if (d.s >= 3) stabilize(S, h); }
+function stabilize(S, h) { h.ds = { s: 0, f: 0, end: "stable" }; dropPend(S, h, "ds", "death"); setConds(h, DOWN, STABLE); log(S, { k: "sys", text: h.name + " ทรงตัวแล้ว แต่ยังหมดสติ" }); }
+function die(S, h) { const f = heroToken(S, h.id); dsOf(h).end = "dead"; dropPend(S, h, "ds", "death"); setConds(h, DEAD); if (f) f.t.dead = true; log(S, { k: "sys", text: h.name + " เสียชีวิต" }); }
+function fall(S, h) { h.ds = normDs(); setConds(h, DOWN); log(S, { k: "sys", text: h.name + " หมดสติ!" }); }
+function wake(S, h) {
+  if (h.ds) setConds(h); else h.conds = h.conds.filter(c => c !== DOWN);
+  delete h.ds; dropPend(S, h, "ds", "death"); const f = heroToken(S, h.id); if (f) delete f.t.dead;
+}
+function hurtHero(S, h, was, n, crit) {
+  if (n <= 0 || h.hp > 0) return; if (was > 0) fall(S, h);
+  if (n - was >= h.max) return doom(S, h, "โดนดาเมจครั้งเดียวแรงถึง HP สูงสุด"); if (was > 0) return;
+  const d = dsOf(h); if (d.end === "stable") { h.ds = normDs(); setConds(h, DOWN); } dsOf(h).f = Math.min(3, dsOf(h).f + (crit ? 2 : 1)); settle(S, h);
+}
+
 /* ---------- ผลของ trigger ---------- */
 const condOk = (S, list) => list.every(c => (c.item ? S.heroes.some(h => h.items.includes(c.item) && heroToken(S, h.id)) : !!S.flags[c.flag]) === c.is);
-function hurt(S, m, t, n, fx, why) {
-  const s = sheet(S, t); s.hp = Math.max(0, s.hp - n); fx.push({ k: "float", map: m.id, x: t.x, y: t.y, text: "−" + n, bad: 1 });
+function hurt(S, m, t, n, fx, why, crit) {
+  const s = sheet(S, t), was = s.hp, hero = heroOf(S, t); if (isDead(hero)) return; s.hp = Math.max(0, s.hp - n); fx.push({ k: "float", map: m.id, x: t.x, y: t.y, text: "−" + n, bad: 1 });
   log(S, { k: "hurt", text: s.name + " เสีย " + n + " HP" + (why ? " (" + why + ")" : "") });
-  if (s.hp === 0) {
-    if (t.kind === "hero") { if (!s.conds.includes("หมดสติ")) s.conds.push("หมดสติ"); log(S, { k: "sys", text: s.name + " หมดสติ!" }); }
-    else if (!t.dead) { t.dead = true; log(S, { k: "sys", text: s.name + " ล้มลง" }); checkClear(S, m, fx); }
+  if (hero) hurtHero(S, hero, was, n, crit);
+  else if (s.hp === 0) {
+    if (!t.dead) { t.dead = true; log(S, { k: "sys", text: s.name + " ล้มลง" }); checkClear(S, m, fx); }
   }
 }
 function checkClear(S, m, fx) {
@@ -304,12 +337,12 @@ function run(S, list, ctx, fx, rng, guard = 0) {
       case "note": log(S, { k: "note", text: e.text, dm: 1 }); break;
       case "scene": log(S, { k: "say", text: e.text }); S.scene = { n: S.n, text: e.text }; break;
       case "save": case "check": {
-        const ts = targets(S, e.who, ctx).filter(o => heroOf(S, o.t)), solo = e.who === "self";
+        const ts = targets(S, e.who, ctx).filter(o => heroOf(S, o.t) && !o.t.dead), solo = e.who === "self";
         for (const o of ts) S.pend.push({ id: uid("p"), k: "roll", save: e.t === "save", abil: e.abil, dc: e.dc, label: e.label, heroId: o.t.heroId, tid: o.t.id, ctx: { ...ctx, tid: o.t.id }, pass: e.pass, fail: e.fail, rest: solo ? list.slice(i + 1) : [], back: ctx.tid });
         if (solo && ts.length) return; break;
       }
       case "damage": { const r = rollDice(e.dice, rng); for (const o of targets(S, e.who, ctx)) if (!o.t.dead) hurt(S, o.m, o.t, Math.max(0, r.total), fx, e.type); fx.push({ k: "roll", who: "", label: "ดาเมจ" + (e.type ? " " + e.type : ""), ...r }); break; }
-      case "heal": { const r = rollDice(e.dice, rng); for (const o of targets(S, e.who, ctx)) heal(S, o.m, o.t, Math.max(0, r.total), fx); break; }
+      case "heal": { const r = rollDice(e.dice, rng); for (const o of targets(S, e.who, ctx)) if (!isDead(heroOf(S, o.t))) heal(S, o.m, o.t, Math.max(0, r.total), fx); break; }
       case "cond": for (const o of targets(S, e.who, ctx)) { const s = sheet(S, o.t); s.conds = s.conds.filter(c => c !== e.name); if (!e.off) s.conds.push(e.name); log(S, { k: "sys", text: s.name + (e.off ? " หายจาก " : " ติดสถานะ ") + e.name }); } break;
       case "give": { const h = f && heroOf(S, f.t); if (h) { h.items.push(e.item); log(S, { k: "sys", text: h.name + " ได้ " + e.item }); } else log(S, { k: "note", dm: 1, text: "ไม่มีผู้รับ " + e.item }); break; }
       case "flag": if (e.on) S.flags[e.name] = true; else delete S.flags[e.name]; break;
@@ -323,7 +356,7 @@ function run(S, list, ctx, fx, rng, guard = 0) {
   for (const m of S.maps) if (m.tokens.some(t => t.kind === "hero")) remember(S, m);
 }
 function heal(S, m, t, n, fx) {
-  const s = sheet(S, t); s.hp = Math.min(s.max, s.hp + n); if (s.hp > 0) { s.conds = s.conds.filter(c => c !== "หมดสติ"); delete t.dead; }
+  const s = sheet(S, t), h = heroOf(S, t); s.hp = Math.min(s.max, s.hp + n); if (s.hp > 0) { if (h) wake(S, h); else delete t.dead; }
   fx.push({ k: "float", map: m.id, x: t.x, y: t.y, text: "+" + n }); log(S, { k: "heal", text: s.name + " ฟื้น " + n + " HP" });
 }
 function reveal(m, r, on) { const a = [...m.seen]; for (let y = r.y; y < r.y + r.h; y++) for (let x = r.x; x < r.x + r.w; x++) if (inMap(m, x, y)) a[y * m.w + x] = on ? "1" : "0"; m.seen = a.join(""); }
@@ -360,6 +393,7 @@ function startCombat(S, m, rng, fx) {
 function beginTurn(S, fx, rng) {
   const c = S.combat, f = c && find(S, c.order[c.i].tid); if (!f) return; const s = sheet(S, f.t);
   c.left = s.speed; fx.push({ k: "turn", tid: f.t.id, name: f.t.hidden ? "" : s.name });
+  const h = heroOf(S, f.t); if (h && h.hp <= 0) askDeath(S, h);
   if (f.t.kind === "hero") for (const z of f.m.zones) if (z.when === "turn" && inZone(z, f.t.x, f.t.y)) tryZone(S, f.m, z, f.t.id, fx, rng);
 }
 function nextTurn(S, fx, rng) {
@@ -376,7 +410,7 @@ function attack(S, f, g, i, adv, fx, rng, secret) {
   const r = rollDice("1d20" + (w.bonus < 0 ? w.bonus : "+" + w.bonus), rng, { adv }), nat = r.dice[0].v, crit = nat === 20, hit = crit || (nat !== 1 && r.total >= d.ac);
   fx.push({ k: "roll", who: a.name, label: w.name + " ใส่ " + d.name, ...r, ok: hit, crit, dm: secret ? 1 : 0 });
   log(S, { k: "roll", who: a.name, text: w.name + " ใส่ " + d.name + ": " + (crit ? "คริติคอล!" : hit ? "โดน" : "พลาด"), total: r.total, ok: hit, dm: secret ? 1 : 0 });
-  if (hit) { const q = rollDice(w.dmg, rng, { crit }); fx.push({ k: "roll", who: a.name, label: "ดาเมจ " + w.name, ...q }); hurt(S, g.m, g.t, Math.max(1, q.total), fx, w.name); }
+  if (hit) { const q = rollDice(w.dmg, rng, { crit }); fx.push({ k: "roll", who: a.name, label: "ดาเมจ " + w.name, ...q }); hurt(S, g.m, g.t, Math.max(1, q.total), fx, w.name, crit); }
 }
 
 /* ---------- คุยกับ NPC ---------- */
@@ -416,6 +450,16 @@ function approach(S, a, f, x, y, near, fx, rng) {
   const p = findPath(f.m, f.t, { x, y }, { near, known: a.dm || !f.m.fog ? null : f.m.seen }); if (!p) return "เดินไปไม่ถึง";
   return step(S, f, p, fx, rng).hit && cheb(f.t, { x, y }) > near ? "stop" : null;
 }
+function deathSave(S, h, a, c, fx, rng) {
+  if (h.hp > 0) return; const d = dsOf(h), f = heroToken(S, h.id); let n = 1, ok;
+  if (a.dm && (c.force === "pass" || c.force === "fail")) { ok = c.force === "pass"; log(S, { k: "note", dm: 1, text: "DM ให้ " + h.name + (ok ? " ผ่าน" : " ไม่ผ่าน") + " death save" }); }
+  else {
+    const r = rollDice("1d20", rng, { adv: int(c.adv, 0, -1, 1) }), v = r.total; ok = v >= 10; if (v === 1) n = 2;
+    fx.push({ k: "roll", who: h.name, label: "Death save", ...r, ok }); log(S, { k: "roll", who: h.name, text: "Death save: " + (v === 20 ? "ลืมตาตื่น!" : v === 1 ? "ไม่ผ่าน นับสองครั้ง" : ok ? "ผ่าน" : "ไม่ผ่าน"), total: v, ok });
+    if (v === 20 && f) return heal(S, f.m, f.t, 1, fx);
+  }
+  if (ok) d.s = Math.min(3, d.s + 1); else d.f = Math.min(3, d.f + n); settle(S, h);
+}
 const XY = c => Number.isInteger(c.x) && Number.isInteger(c.y);
 const PL = {
   move(S, c, a, fx, rng) {
@@ -451,7 +495,7 @@ const PL = {
   },
   answer(S, c, a, fx, rng) {
     const i = S.pend.findIndex(p => p.id === c.id && p.k === "roll"), p = S.pend[i], pl = S.players[a.pid]; if (!p || (!a.dm && (!pl || pl.heroId !== p.heroId))) return "ไม่มีการทอยนี้แล้ว";
-    const h = S.heroes.find(h => h.id === p.heroId); S.pend.splice(i, 1); if (!h) return; let ok;
+    const h = S.heroes.find(h => h.id === p.heroId); S.pend.splice(i, 1); if (!h) return; if (p.ds) return deathSave(S, h, a, c, fx, rng); let ok;
     if (a.dm && (c.force === "pass" || c.force === "fail")) { ok = c.force === "pass"; log(S, { k: "note", dm: 1, text: "DM ให้ " + h.name + (ok ? " ผ่าน" : " ไม่ผ่าน") }); }
     else {
       const b = mod(h.abil[p.abil]) + (p.save && h.saves.includes(p.abil) ? h.prof : 0), r = rollDice("1d20" + (b < 0 ? b : "+" + b), rng, { adv: int(c.adv, 0, -1, 1) }); ok = r.total >= p.dc;
@@ -466,19 +510,19 @@ const PL = {
     fx.push({ k: "roll", who, label, ...r, dm }); log(S, { k: "roll", who, text: (label || "ทอย") + " " + r.expr, total: r.total, dm });
   },
   say(S, c, a) { const t = str(c.text, 400).trim(), p = S.players[a.pid], h = p && S.heroes.find(h => h.id === p.heroId); if (!t) return; log(S, { k: "chat", name: a.dm ? "DM" : h ? h.name : p ? p.name : "?", text: t }); },
-  endturn(S, c, a, fx, rng) { if (!S.combat) return "ไม่ได้อยู่ในการต่อสู้"; if (!a.dm && !own(S, a, turnOf(S))) return "ยังไม่ถึงตาคุณ"; nextTurn(S, fx, rng); },
-  hp(S, c, a, fx) { const f = own(S, a, c.tid), n = int(c.n, 0, -999, 999); if (!f || !n) return "ปรับ HP ไม่ได้"; if (n < 0) hurt(S, f.m, f.t, -n, fx, a.dm ? "DM" : "ปรับเอง"); else heal(S, f.m, f.t, n, fx); },
+  endturn(S, c, a, fx, rng) { if (!S.combat) return "ไม่ได้อยู่ในการต่อสู้"; if (!a.dm && !own(S, a, turnOf(S))) return "ยังไม่ถึงตาคุณ"; if (!a.dm && S.pend.some(p => p.ds && p.tid === turnOf(S))) return "ทอย death save ก่อน"; nextTurn(S, fx, rng); },
+  hp(S, c, a, fx) { const f = own(S, a, c.tid), n = int(c.n, 0, -999, 999); if (!f || !n) return "ปรับ HP ไม่ได้"; if (isDead(heroOf(S, f.t)) && (n < 0 || !a.dm)) return sheet(S, f.t).name + " ตายแล้ว"; if (n < 0) hurt(S, f.m, f.t, -n, fx, a.dm ? "DM" : "ปรับเอง"); else heal(S, f.m, f.t, n, fx); },
   claim(S, c, a) {
     const p = S.players[a.pid], h = S.heroes.find(h => h.id === c.hero); if (!p || !h) return "ไม่พบตัวละครนี้";
     for (const k in S.players) { const q = S.players[k]; if (k !== a.pid && q.heroId === h.id) { if (q.on) return h.name + " มีคนเล่นอยู่แล้ว"; q.heroId = ""; } } p.heroId = h.id; ensureToken(S, h);
   },
-  create(S, c, a) { const p = S.players[a.pid]; if (!p) return "ยังไม่ได้เข้าห้อง"; if (S.heroes.length >= 16) return "ตัวละครเต็มแล้ว"; const h = normHero({ ...obj(c.hero), id: uid("h"), img: "" }); h.hp = h.max; S.heroes.push(h); return PL.claim(S, { hero: h.id }, a); },
+  create(S, c, a) { const p = S.players[a.pid]; if (!p) return "ยังไม่ได้เข้าห้อง"; if (S.heroes.length >= 16) return "ตัวละครเต็มแล้ว"; const h = normHero({ ...obj(c.hero), id: uid("h"), img: "" }); h.hp = h.max; delete h.ds; S.heroes.push(h); return PL.claim(S, { hero: h.id }, a); },
   sheet(S, c, a) {
     const p = S.players[a.pid], h = p && S.heroes.find(h => h.id === p.heroId), u = obj(c.set); if (!h) return "ยังไม่มีตัวละคร"; const o = {};
     for (const k of ["name", "cls", "art", "color", "notes", "items", "attacks", "abil", "ac", "max", "speed", "prof", "saves", "link"]) if (u[k] !== undefined) o[k] = u[k]; Object.assign(h, normHero({ ...h, ...o }));
   }
 };
-function ensureToken(S, h) { if (heroToken(S, h.id)) return; const m = mapById(S, S.mapId) || S.maps[0], other = m.tokens.find(t => t.kind === "hero"), at = other || m.start, p = freeSpot(m, at.x, at.y); m.tokens.push(normToken({ kind: "hero", heroId: h.id, name: h.name, x: p.x, y: p.y })); remember(S, m); }
+function ensureToken(S, h) { if (heroToken(S, h.id)) return; const m = mapById(S, S.mapId) || S.maps[0], other = m.tokens.find(t => t.kind === "hero"), at = other || m.start, p = freeSpot(m, at.x, at.y); m.tokens.push(normToken({ kind: "hero", heroId: h.id, name: h.name, x: p.x, y: p.y, dead: isDead(h) })); remember(S, m); }
 const DM = {
   title(S, c) { if (c.title !== undefined) S.title = str(c.title, 80) || "แคมเปญ"; if (c.intro !== undefined) S.intro = str(c.intro, 2000); },
   place(S, c) { const f = find(S, c.tid); if (!f || !XY(c) || !inMap(f.m, c.x, c.y)) return "วางตรงนั้นไม่ได้"; f.t.x = c.x; f.t.y = c.y; if (S.live && f.t.kind === "hero") remember(S, f.m); },
@@ -491,13 +535,19 @@ const DM = {
   },
   mapdel(S, c) { const m = mapById(S, c.map); if (!m || S.maps.length < 2) return "ต้องมีอย่างน้อยหนึ่งแผนที่"; if (m.tokens.some(t => t.kind === "hero")) return "ย้ายผู้เล่นออกจากแผนที่นี้ก่อน"; S.maps = S.maps.filter(x => x !== m); if (S.mapId === m.id) S.mapId = S.maps[0].id; if (S.combat && S.combat.map === m.id) S.combat = null; },
   tokenadd(S, c) { const m = mapById(S, c.map); if (!m) return "ไม่พบแผนที่"; const t = normToken({ ...clone(obj(c.token)), id: "" }); for (const q of t.script.topics) q.do = normEffects(q.do, () => { }); const p = freeSpot(m, clamp(t.x, 0, m.w - 1), clamp(t.y, 0, m.h - 1)); t.x = p.x; t.y = p.y; m.tokens.push(t); if (S.combat && S.combat.map === m.id && t.kind === "enemy" && !t.hidden) S.combat.order.push({ tid: t.id, init: 0, b: 0 }); },
-  tokenset(S, c, a, fx) { const f = find(S, c.tid); if (!f) return "ไม่พบตัวละคร"; const u = obj(c.set), n = normToken({ ...f.t, ...u, id: f.t.id, x: f.t.x, y: f.t.y }); for (const q of n.script.topics) q.do = normEffects(q.do, () => { }); const met = f.t.met; for (const k in f.t) delete f.t[k]; Object.assign(f.t, n); if (met) f.t.met = met; if (f.t.hp > 0) delete f.t.dead; },
+  tokenset(S, c, a, fx) { const f = find(S, c.tid); if (!f) return "ไม่พบตัวละคร"; const u = obj(c.set), n = normToken({ ...f.t, ...u, id: f.t.id, x: f.t.x, y: f.t.y }); for (const q of n.script.topics) q.do = normEffects(q.do, () => { }); const met = f.t.met; for (const k in f.t) delete f.t[k]; Object.assign(f.t, n); if (met) f.t.met = met; if (f.t.kind !== "hero" && f.t.hp > 0) delete f.t.dead; },
   tokendel(S, c, a, fx, rng) { const f = find(S, c.tid); if (!f) return; f.m.tokens = f.m.tokens.filter(t => t !== f.t); S.pend = arr(S.pend).filter(p => p.tid !== c.tid && p.npc !== c.tid); const k = S.combat; if (k) { const i = k.order.findIndex(o => o.tid === c.tid); if (i >= 0) { k.order.splice(i, 1); if (!k.order.length) S.combat = null; else { if (i < k.i) k.i--; if (k.i >= k.order.length) k.i = 0; if (i === k.i) beginTurn(S, fx, rng); } } } },
   zoneadd(S, c) { const m = mapById(S, c.map); if (!m) return "ไม่พบแผนที่"; m.zones.push(normZone({ ...clone(obj(c.zone)), id: str(obj(c.zone).id, 40) }, () => { })); },
   zoneset(S, c) { for (const m of S.maps) { const i = m.zones.findIndex(z => z.id === c.zid); if (i >= 0) { m.zones[i] = normZone({ ...m.zones[i], ...obj(c.set), id: c.zid }, () => { }); return; } } return "ไม่พบพื้นที่"; },
   zonedel(S, c) { for (const m of S.maps) m.zones = m.zones.filter(z => z.id !== c.zid); if (S.pend) S.pend = S.pend.filter(p => p.zid !== c.zid); },
   heroadd(S, c) { if (S.heroes.length >= 16) return "ตัวละครเต็มแล้ว"; S.heroes.push(normHero({ ...clone(obj(c.hero)), id: "" })); },
-  heroset(S, c) { const h = S.heroes.find(h => h.id === c.hero); if (!h) return "ไม่พบตัวละคร"; Object.assign(h, normHero({ ...h, ...obj(c.set), id: h.id })); if (h.hp > 0) h.conds = h.conds.filter(x => x !== "หมดสติ"); },
+  heroset(S, c) { const h = S.heroes.find(h => h.id === c.hero); if (!h) return "ไม่พบตัวละคร"; const was = h.hp, { ds, ...u } = obj(c.set); Object.assign(h, normHero({ ...h, ...u, id: h.id })); if (!S.live) { if (h.hp > 0) h.conds = h.conds.filter(x => x !== DOWN); } else if (h.hp > 0) wake(S, h); else if (was > 0) fall(S, h); },
+  ds(S, c) {
+    const h = S.heroes.find(h => h.id === c.hero); if (!h) return "ไม่พบตัวละคร"; if (h.hp > 0) return h.name + " ยังมี HP อยู่"; if (isDead(h)) return h.name + " ตายแล้ว เพิ่ม HP ถ้าจะชุบ"; const d = dsOf(h);
+    if (c.op === "ask") { if (d.end) return h.name + " ทรงตัวแล้ว"; if (d.f >= 3) return "เลือกก่อนว่าจะให้ตายหรือให้รอด"; if (!heroToken(S, h.id)) return h.name + " ยังไม่ได้อยู่บนแผนที่"; askDeath(S, h); return; }
+    if (c.op === "stable") return stabilize(S, h);
+    if (c.op !== "set") return "ไม่รู้จักคำสั่ง"; h.ds = { s: int(c.s, d.s, 0, 3), f: int(c.f, d.f, 0, 3), end: "" }; setConds(h, DOWN); dropPend(S, h, "death"); settle(S, h);
+  },
   herodel(S, c, a, fx, rng) { const f = heroToken(S, c.hero); if (f) DM.tokendel(S, { tid: f.t.id }, a, fx, rng); S.heroes = S.heroes.filter(h => h.id !== c.hero); for (const k in S.players || {}) if (S.players[k].heroId === c.hero) S.players[k].heroId = ""; },
   heroplace(S, c) { const h = S.heroes.find(h => h.id === c.hero); if (h) ensureToken(S, h); },
   fire(S, c, a, fx, rng) { for (const m of S.maps) for (const z of m.zones) if (z.id === c.zid) { const h = c.tid ? find(S, c.tid) : { t: m.tokens.find(t => t.kind === "hero" && inZone(z, t.x, t.y)) || m.tokens.find(t => t.kind === "hero") }; fire(S, m, z, h && h.t ? h.t.id : "", fx, rng); return; } return "ไม่พบพื้นที่"; },
@@ -505,6 +555,7 @@ const DM = {
     const i = S.pend.findIndex(p => p.id === c.id), p = S.pend[i]; if (!p) return "เรื่องนี้จบไปแล้ว"; S.pend.splice(i, 1);
     if (p.k === "zone" && c.op === "run") return DM.fire(S, { zid: p.zid, tid: p.tid }, a, fx, rng);
     if (p.k === "zone") for (const m of S.maps) for (const z of m.zones) if (z.id === p.zid) z.done = true;
+    if (p.k === "death") { const h = S.heroes.find(h => h.id === p.heroId); if (h && h.hp <= 0) return c.op === "run" ? die(S, h) : stabilize(S, h); return; }
     if (p.k === "talk" && c.op === "run") return DM.npcsay(S, { tid: p.npc, text: c.text });
     if (p.k === "roll" && c.op !== "run") run(S, p.rest, { ...p.ctx, tid: p.back }, fx, rng);
   },
@@ -521,6 +572,7 @@ const DM = {
 
 /* ---------- สิ่งที่ผู้เล่นคนหนึ่งเห็น: ไม่มีกับดัก ของซ่อน หรือโน้ต DM ปนไป ---------- */
 const zoneSeen = (m, z) => { if (!m.fog) return true; for (let y = z.y; y < Math.min(m.h, z.y + z.h); y++) for (let x = z.x; x < Math.min(m.w, z.x + z.w); x++) if (m.seen[y * m.w + x] === "1") return true; return false; };
+const dsView = h => h.hp > 0 ? undefined : normDs(h.ds);
 const health = s => s.hp <= 0 ? 0 : s.hp >= s.max ? 4 : s.hp > s.max / 2 ? 3 : s.hp > s.max / 4 ? 2 : 1;
 function view(S, pid) {
   const p = S.players[pid] || {}, h = S.heroes.find(h => h.id === p.heroId), f = h && heroToken(S, h.id), m = f ? f.m : mapById(S, S.mapId), vis = visible(S, m);
@@ -530,16 +582,16 @@ function view(S, pid) {
   const names = {}; for (const mm of S.maps) for (const t of mm.tokens) names[t.id] = t.kind === "hero" || (mm === m && cansee(t)) ? { name: sheet(S, t).name, art: sheet(S, t).art, img: sheet(S, t).img, color: sheet(S, t).color, dead: t.dead ? 1 : 0, kind: t.kind } : null;
   const c = S.combat;
   return {
-    title: S.title, you: { name: p.name || "", heroId: p.heroId || "", tid: f ? f.t.id : "" }, hero: h ? clone(h) : null,
+    title: S.title, you: { name: p.name || "", heroId: p.heroId || "", tid: f ? f.t.id : "" }, hero: h ? clone({ ...h, ds: dsView(h) }) : null,
     map: { id: m.id, name: m.name, w: m.w, h: m.h, g, o, bg: m.bg, fog: m.fog, vis: m.fog ? Array.from(vis).join("") : "", tokens: toks, zones: m.zones.filter(z => z.shown && !z.off && zoneSeen(m, z)).map(z => ({ id: z.id, name: z.name, x: z.x, y: z.y, w: z.w, h: z.h })) },
-    party: S.heroes.map(q => { const pl = Object.values(S.players).find(x => x.heroId === q.id); return { id: q.id, name: q.name, cls: q.cls, art: q.art, img: q.img, color: q.color, hp: q.hp, max: q.max, ac: q.ac, conds: q.conds, by: pl ? pl.name : "", on: !!(pl && pl.on), here: !!heroToken(S, q.id) }; }),
+    party: S.heroes.map(q => { const pl = Object.values(S.players).find(x => x.heroId === q.id); return { id: q.id, name: q.name, cls: q.cls, art: q.art, img: q.img, color: q.color, hp: q.hp, max: q.max, ac: q.ac, conds: q.conds, ds: dsView(q), by: pl ? pl.name : "", on: !!(pl && pl.on), here: !!heroToken(S, q.id) }; }),
     combat: c ? { round: c.round, i: c.i, left: c.left, order: c.order.map(q => names[q.tid] ? { tid: q.tid, ...names[q.tid] } : { tid: "", name: "?", art: "", color: "#667788" }) } : null,
-    pend: S.pend.filter(q => q.k === "roll" && h && q.heroId === h.id).map(q => ({ id: q.id, abil: q.abil, save: q.save, label: q.label })),
+    pend: S.pend.filter(q => q.k === "roll" && h && q.heroId === h.id).map(q => ({ id: q.id, abil: q.abil, save: q.save, label: q.label, ds: q.ds })),
     log: S.log.filter(e => !e.dm && (e.k !== "tell" || (h && e.hero === h.id))).slice(-80).map(e => { const { hero, ...r } = e; return r; }), scene: S.scene
   };
 }
 const fxFor = (S, pid, fx) => { const v = view(S, pid), ids = new Set(v.map.tokens.map(t => t.id)); return fx.filter(e => !e.dm && (e.k === "roll" || (e.k === "turn" ? ids.has(e.tid) : e.map === v.map.id && (e.k === "path" ? ids.has(e.tid) : !v.map.vis || v.map.vis[e.y * v.map.w + e.x] === "1")))); };
 
-const api = { GROUND, OBJ, ABIL, ARTS, EFFECTS, WHEN, normalize, normHero, normToken, startSession, apply, view, fxFor, visible, findPath, find, sheet, heroToken, mapById, parseDice, rollDice, turnOf, mod, sgn, uid, clone, okAsset, health, canTalk, topicsFor, inZone, blocksMove, cheb };
+const api = { GROUND, OBJ, ABIL, ARTS, EFFECTS, WHEN, normalize, normHero, normToken, startSession, apply, view, fxFor, visible, findPath, find, sheet, heroToken, mapById, parseDice, rollDice, turnOf, mod, sgn, uid, clone, okAsset, health, dsView, canTalk, topicsFor, inZone, blocksMove, cheb };
 if (typeof module !== "undefined" && module.exports) module.exports = api; else root.Engine = api;
 })(typeof window !== "undefined" ? window : globalThis);
